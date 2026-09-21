@@ -217,6 +217,9 @@ Status IExecutionFrame::ReleaseMLValueImpl(int ort_value_idx) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "invalid index ", ort_value_idx);
   }
 
+  if (all_values_[ort_value_idx].IsAllocated()) {
+      fprintf(stderr, "[DDR_DEBUG] RELEASE MLVALUE: idx=%d\n", ort_value_idx);
+  }
   all_values_[ort_value_idx] = OrtValue();
   return Status::OK();
 }

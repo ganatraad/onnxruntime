@@ -205,6 +205,8 @@ Status BFCArena::Extend(size_t rounded_bytes) {
 
   LOGS_DEFAULT(INFO) << "Extended allocation by " << bytes << " bytes.";
 
+  fprintf(stderr, "[DDR_DEBUG] ARENA EXTEND: requested=%zu actual=%zu current_total=%zu\n", 
+          rounded_bytes, bytes, stats_.total_allocated_bytes);
   stats_.total_allocated_bytes += bytes;
   LOGS_DEFAULT(INFO) << "Total allocated bytes: "
                      << stats_.total_allocated_bytes;
@@ -313,6 +315,10 @@ void* BFCArena::AllocateRawInternal(size_t num_bytes,
                                     Stream* stream,
                                     bool enable_cross_stream_reusing,
                                     WaitNotificationFn wait_fn) {
+  if (num_bytes > 10 * 1024 * 1024) { // Only log > 10MB
+      fprintf(stderr, "[DDR_DEBUG] ALLOC REQUEST: size=%zu stream=%p cross_stream_enabled=%d\n", 
+              num_bytes, (void*)stream, enable_cross_stream_reusing);
+  }
   if (num_bytes == 0) {
     LOGS_DEFAULT(VERBOSE) << "tried to allocate 0 bytes";
     return nullptr;
@@ -335,6 +341,9 @@ void* BFCArena::AllocateRawInternal(size_t num_bytes,
                              wait_fn);
 
   if (chunk != nullptr) {
+    if (num_bytes > 10 * 1024 * 1024) {
+        fprintf(stderr, "[DDR_DEBUG] ALLOC SUCCESS (SEARCH): ptr=%p size=%zu\n", chunk->ptr, num_bytes);
+    }
     // if it is on default stream (the new allocate chunk), assign to current stream
     if (chunk->stream == nullptr) {
       chunk->stream = stream;
@@ -342,6 +351,11 @@ void* BFCArena::AllocateRawInternal(size_t num_bytes,
         chunk->stream_timestamp = stream->GetCurrentTimestamp();
     }
     return chunk->ptr;
+  } else {
+    if (num_bytes > 10 * 1024 * 1024) {
+        fprintf(stderr, "[DDR_DEBUG] ALLOC FAILED (SEARCH): size=%zu. TotalManaged=%zu\n", 
+                num_bytes, stats_.total_allocated_bytes);
+    }
   }
 
   LOGS_DEFAULT(INFO) << "Extending BFCArena for " << device_allocator_->Info().name
@@ -429,10 +443,23 @@ BFCArena::Chunk* BFCArena::FindChunkPtr(BinNum bin_num, size_t rounded_bytes,
       ORT_ENFORCE(!chunk->in_use());
       if (chunk->size >= rounded_bytes) {
         // We found an existing chunk that fits us that wasn't in use, now check the stream
-        bool safe_to_use = chunk->stream == stream ||
-                           !chunk->stream ||
-                           (stream && chunk->stream &&
-                            chunk->stream_timestamp < stream->GetLastSyncTimestampWithTargetStream(chunk->stream));
+        bool same_stream = chunk->stream == stream;
+        bool no_stream = !chunk->stream;
+        bool synced = stream && chunk->stream &&
+                      chunk->stream_timestamp < stream->GetLastSyncTimestampWithTargetStream(chunk->stream);
+        
+        bool safe_to_use = same_stream || no_stream || synced;
+
+        if (chunk->size > 100 * 1024 * 1024) { // Log large chunks > 100MB
+            if (safe_to_use) {
+                fprintf(stderr, "[DDR_DEBUG] REUSE SUCCESS: chunk=%p size=%zu same_stream=%d no_stream=%d synced=%d\n", 
+                        chunk->ptr, chunk->size, same_stream, no_stream, synced);
+            } else {
+                fprintf(stderr, "[DDR_DEBUG] REUSE REJECTED: chunk=%p size=%zu same_stream=%d no_stream=%d synced=%d\n", 
+                        chunk->ptr, chunk->size, same_stream, no_stream, synced);
+            }
+        }
+
         if (safe_to_use) {
           // the chunk with same stream has higher priority.
           return SplitFreeChunkFromBin(&b->free_chunks, citer, rounded_bytes, num_bytes);
@@ -574,6 +601,9 @@ Status BFCArena::Shrink() {
 }
 
 void BFCArena::DeallocateRawInternal(void* ptr) {
+  if (ptr) {
+      fprintf(stderr, "[DDR_DEBUG] ARENA DEALLOC: ptr=%p\n", ptr);
+  }
   // Find the chunk from the ptr.
   BFCArena::ChunkHandle h = region_manager_.get_handle(ptr);
   ORT_ENFORCE(h != kInvalidChunkHandle);

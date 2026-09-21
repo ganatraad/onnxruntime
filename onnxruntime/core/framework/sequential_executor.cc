@@ -332,6 +332,9 @@ class KernelScope {
     utils::DumpNodeInputs(dump_context_, kernel_context_, kernel_.Node(), session_state_);
 #endif
 
+    fprintf(stderr, "[DDR_DEBUG] KERNEL START: %s (%s)\n", 
+            kernel_.Node().Name().c_str(), kernel_.KernelDef().OpName().c_str());
+
 #ifdef ENABLE_NVTX_PROFILE
     node_compute_range_.Begin();
 #endif
