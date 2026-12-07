@@ -224,8 +224,13 @@ class PlannerImpl {
     // deallocate_point is an index into the execution-plan; thus, ml_value becomes free after
     // this step in the execution-plan is completed.
     size_t deallocate_point;
-    FreeBufferInfo(OrtValueIndex ort_value, size_t dealloc_point)
-        : ml_value(ort_value), deallocate_point(dealloc_point) {}
+    // Normalized estimated byte size (treating symbolic dims as 1) of this dead buffer.
+    size_t estimated_bytes{0};
+    // Cumulative normalized bytes of fresh kAllocate buffers on the same device while this
+    // buffer has sat unused in freelist_.
+    size_t intervening_alloc_bytes{0};
+    FreeBufferInfo(OrtValueIndex ort_value, size_t dealloc_point, size_t est_bytes = 0)
+        : ml_value(ort_value), deallocate_point(dealloc_point), estimated_bytes(est_bytes) {}
   };
 
   // freelist_ : a list of ml-values whose buffers are free to be reused, sorted by when
@@ -617,6 +622,94 @@ class PlannerImpl {
       }
     }
     return false;
+  }
+
+  // Estimate normalized byte size of a tensor for comparing relative allocation pressure.
+  // Symbolic dimensions (e.g., dynamic batch_size) are normalized to 1 so ratios across
+  // stages sharing the same symbolic dims remain exact.
+  size_t EstimateNormalizedByteSize(const onnxruntime::NodeArg& arg) const {
+    if (!arg.Exists() || IsNonTensor(arg)) {
+      return 0;
+    }
+#if !defined(DISABLE_OPTIONAL_TYPE)
+    if (IsOptionalType(arg)) {
+      return 0;
+    }
+#endif
+    const auto* type_proto = arg.TypeAsProto();
+    if (type_proto == nullptr ||
+        type_proto->tensor_type().elem_type() == ONNX_NAMESPACE::TensorProto_DataType_STRING) {
+      return 0;
+    }
+    const auto* p_shape = context_->GetShape(arg);
+    if (p_shape == nullptr || p_shape->dim_size() == 0) {
+      return 0;
+    }
+
+    size_t elem_count = 1;
+    for (int i = 0; i < p_shape->dim_size(); ++i) {
+      const auto& dim = p_shape->dim(i);
+      if (utils::HasDimValue(dim)) {
+        if (dim.dim_value() <= 0) {
+          return 0;
+        }
+        const size_t d = static_cast<size_t>(dim.dim_value());
+        if (elem_count > std::numeric_limits<size_t>::max() / d) {
+          return 0;
+        }
+        elem_count *= d;
+      }
+      // Symbolic / unknown dims are normalized to 1.
+    }
+
+    const size_t elem_size = GetElementSize(arg.Type());
+    const int32_t sub_elems = GetSubElemCount(arg.Type());
+    if (elem_size == 0 || sub_elems <= 0) {
+      return 0;
+    }
+    if (elem_count > std::numeric_limits<size_t>::max() / elem_size) {
+      return 0;
+    }
+    return (elem_count * elem_size) / static_cast<size_t>(sub_elems);
+  }
+
+  // When a fresh kAllocate is emitted on a device, dead buffers sitting in freelist_ on that
+  // same device could have been freed back to the allocator (e.g. BFCArena) to satisfy it.
+  // Evict dead buffers (>= 64 KiB) once cumulative intervening fresh allocations reach their own
+  // size, preventing cross-stage lifetime stretching (e.g. U-Net encoder -> decoder, Transformer
+  // Attention <-> MLP) while preserving short-range reuse within uniform/bottleneck blocks
+  // (e.g. ResNet-50) and on small CPU/control tensors.
+  void EvictStaleFreelistBuffers(const onnxruntime::NodeArg& new_alloc_arg) {
+    static constexpr size_t kMinEvictableBufferBytes = 64 * 1024;
+    const size_t new_bytes = EstimateNormalizedByteSize(new_alloc_arg);
+    if (new_bytes == 0 || freelist_.empty()) {
+      return;
+    }
+    const auto& new_loc = AllocPlan(new_alloc_arg.Name()).location;
+    for (auto it = freelist_.begin(); it != freelist_.end();) {
+      const size_t reusable = static_cast<size_t>(it->ml_value);
+      const onnxruntime::NodeArg* p_node_arg = ort_value_info_.at(reusable).p_def_site;
+      if (p_node_arg == nullptr || !(AllocPlan(p_node_arg->Name()).location == new_loc)) {
+        ++it;
+        continue;
+      }
+      if (it->intervening_alloc_bytes <= std::numeric_limits<size_t>::max() - new_bytes) {
+        it->intervening_alloc_bytes += new_bytes;
+      } else {
+        it->intervening_alloc_bytes = std::numeric_limits<size_t>::max();
+      }
+      if (it->estimated_bytes >= kMinEvictableBufferBytes &&
+          it->intervening_alloc_bytes >= it->estimated_bytes) {
+        LOGS(logger_, VERBOSE) << "Evicting dead buffer " << p_node_arg->Name()
+                               << " (est_bytes=" << it->estimated_bytes
+                               << ", dealloc_pc=" << it->deallocate_point
+                               << ") from freelist after " << it->intervening_alloc_bytes
+                               << " intervening kAllocate bytes";
+        it = freelist_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
 
   void Initialize(size_t num_ml_values) {
@@ -1655,8 +1748,15 @@ class PlannerImpl {
         } else {
           // otherwise: allocate a new buffer for this output
           AllocPlan(current).alloc_kind = AllocKind::kAllocate;
+          EvictStaleFreelistBuffers(*node_output);
         }
       }
+
+      auto push_to_freelist = [&](OrtValueIndex original) {
+        const onnxruntime::NodeArg* p_def = ort_value_info_.at(static_cast<size_t>(original)).p_def_site;
+        const size_t est_bytes = p_def != nullptr ? EstimateNormalizedByteSize(*p_def) : 0;
+        freelist_.push_front(FreeBufferInfo(original, program_counter, est_bytes));
+      };
 
       // determine if inputs of *pnode can be freed:
       for (auto node_input : pnode->InputDefs()) {
@@ -1674,7 +1774,7 @@ class PlannerImpl {
           // The index will be -1 if it's an initializer that was removed as part of a temporary workaround.
           // See comments in the OrtValueInfo definition.
           if ((original != -1) && (0 == DecrementUseCount(original))) {
-            freelist_.push_front(FreeBufferInfo(original, program_counter));
+            push_to_freelist(original);
           }
         }
       }
@@ -1694,7 +1794,7 @@ class PlannerImpl {
           // The index will be -1 if it's an initializer that was removed as part of a temporary workaround.
           // See comments in the OrtValueInfo definition.
           if ((original != -1) && (0 == DecrementUseCount(original))) {
-            freelist_.push_front(FreeBufferInfo(original, program_counter));
+            push_to_freelist(original);
           }
         }
       }
@@ -1708,7 +1808,7 @@ class PlannerImpl {
             // The index will be -1 if it's an initializer that was removed as part of a temporary workaround.
             // See comments in the OrtValueInfo definition.
             if (0 == DecrementUseCount(original)) {
-              freelist_.push_front(FreeBufferInfo(original, program_counter));
+              push_to_freelist(original);
             }
           }
         }
